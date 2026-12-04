@@ -247,7 +247,12 @@ var OPERATOR_PRICES = {
   op_striker: 3000,
   op_cammy: 3500,
   op_tactical: 3500,
-  op_swat: 3000
+  op_swat: 3000,
+  op_ranger: 3000,
+  op_ranger_urban: 3000,
+  op_vector: 4000,
+  op_vector_shadow: 4000,
+  op_vector_arctic: 4000
 };
 
 // Challenge definitions by tab. Progress is counted HERE from the match results of the game server (same numbers as ChallengeService.cs).
@@ -456,7 +461,8 @@ function rpcBuyOperator(ctx, logger, nk, payload) {
   }
   var price = OPERATOR_PRICES[operatorId];
   var status = "ok";
-  var done = mutateProfile(nk, ctx.userId, function (profile) {
+  var unlocked = [];
+  var done = mutateProfile(nk, ctx.userId, function (profile, now) {
     status = "ok";
     if (profile.operators.indexOf(operatorId) >= 0) {
       status = "already_owned";
@@ -467,13 +473,18 @@ function rpcBuyOperator(ctx, logger, nk, payload) {
       return null;
     }
     profile.coins -= price;
-    profile.operators.push(operatorId);
+    var owned = jsArray(profile.operators);
+    owned.push(operatorId);
+    profile.operators = owned;
+    unlocked = unlockAchievements(profile, now, 0);
     return {};
   });
   if (status === "ok") {
     logger.info("railbound_buy_operator: %s bought %s for %d coins", ctx.userId, operatorId, price);
+    achievementNotes(nk, logger, ctx.userId, unlocked);
+    if (unlocked.length > 0) { syncStore(ctx, nk, logger, ctx.userId); }
   }
-  return profileReply(status, done.profile);
+  return profileReply(status, done.profile, { newlyUnlocked: unlocked });
 }
 
 function challengeDef(tab, key) {
@@ -787,6 +798,8 @@ function rpcReportMatch(ctx, logger, nk, payload) {
       var survived = clampInt(entry.survivedSeconds, 0, 7200);
       var reward = matchReward(placement, totalPlayers, kills, survived);
       var status = "paid";
+      var played = playtimeTotal(nk, userId);
+      var unlocked = [];
 
       var done = mutateProfile(nk, userId, function (profile, now) {
         status = "paid";
@@ -814,10 +827,14 @@ function rpcReportMatch(ctx, logger, nk, payload) {
           placement: placement, totalPlayers: totalPlayers, kills: kills, survivedSeconds: survived, at: now,
           weapons: weaponAward, seasonTier: seasonTier(profile)
         };
+        countMatchStats(profile, won, kills, survived, placement);
+        unlocked = unlockAchievements(profile, now, played);
         return { award: award, oldTier: oldTier, newTier: seasonTier(profile), won: won, level: profile.level };
       });
       if (status === "paid" && done.extra) {
         afterMatchPaid(nk, logger, userId, done.extra, kills, done.profile);
+        achievementNotes(nk, logger, userId, unlocked);
+        if (unlocked.length > 0) { syncStore(ctx, nk, logger, userId); }
       }
       results.push({ userId: userId, status: status, xp: done.extra ? done.extra.award.xp : 0, coins: done.extra ? done.extra.award.coins : 0 });
     } catch (e) {
@@ -1929,6 +1946,436 @@ function rpcQueueJoin(ctx, logger, nk, payload) {
   throw new Error("could not open a matchmaking session");
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// OneEngine Store: sign-in with launch tickets, guest progress, achievements and play time (docs: Railbound repo
+// docs/characters-and-store-plan.md, part 2). The store is the user's own launcher with its Platform API.
+//
+// SIGN-IN   The game (started by the launcher with --oe-ticket, or after an in-game OneEngine sign-in) calls Nakama's custom
+//           authentication with a single-use launch ticket. beforeAuthenticateCustom redeems it at the Platform API (server to
+//           server, PLATFORM_SERVICE_KEY) and swaps it for the stable identity "oe:<store user id>". A custom id is never taken
+//           from a client as is, and linking one is only possible with a ticket too, so nobody can claim "oe:<someone>".
+//           Guest (device) sign-in stays as the fallback; it is not blocked.
+//     railbound_adopt_guest   player -> { deviceId, dryRun } a NEW store account takes over this PC's guest account (its
+//                             progress): the empty store account is deleted and its "oe:" id linked to the guest account.
+// ACHIEVEMENTS  Definitions below; unlocked only here, from data the client cannot forge (the game server's match reports,
+//           level, operators bought with server coins, battle pass tier, weapon levels, server-counted play time). Stored in the
+//           write-protected profile (achievements: { id: unlockedAtMs }); an unlock pays its coins once and sends notification
+//           104. Store accounts' unlocks are reported to the Platform API, which shows them in the launcher.
+//     railbound_achievements  player -> definitions with progress and unlock times (unlocks anything already earned)
+// PLAY TIME The game calls railbound_playtime about once a minute. Only the real time since the previous call counts, at most
+//           PLAYTIME_BEAT_MAX_S, and nothing after a gap, so a client cannot add time. Store accounts' play time is forwarded
+//           to the Platform API in batches.
+//     railbound_playtime      player -> { totalSeconds, sessionSeconds }
+// Settings (runtime.env): PLATFORM_API_URL, PLATFORM_SERVICE_KEY (a Secret). Without them store sign-in is refused and
+// nothing is reported; guests, achievements and play time still work.
+
+var STORE_PRODUCT = "railbound";
+var STORE_ID_PREFIX = "oe:";
+var NOTE_ACHIEVEMENT = 104;
+var ADOPT_WINDOW_MS = 30 * 60000;     // a store account may take over a guest only within this long after it was created
+var PLAYTIME_COLLECTION = "player_stats";
+var PLAYTIME_KEY = "playtime";
+var PLAYTIME_BEAT_MAX_S = 90;         // the most one call can add (the game calls every 60 s)
+var PLAYTIME_GAP_S = 150;             // a longer silence ends the session: the time in between is not counted
+var PLAYTIME_FLUSH_S = 300;           // forward to the store at most this often ...      (runtime.env PLAYTIME_FLUSH_S, tests only)
+var PLAYTIME_FLUSH_MIN_S = 60;        // ... and only once at least this much is waiting (runtime.env PLAYTIME_FLUSH_MIN_S, tests only)
+var STORE_SYNC_KEY = "store_sync";
+
+var ACHIEVEMENTS = [
+  { id: "first_match", name: "Boots on the Ground", description: "Finish your first match.", stat: "matches", goal: 1, coins: 100, icon: "boot" },
+  { id: "first_blood", name: "First Blood", description: "Get your first elimination.", stat: "kills", goal: 1, coins: 100, icon: "crosshair" },
+  { id: "first_win", name: "End of the Line", description: "Win a match.", stat: "wins", goal: 1, coins: 500, icon: "crown" },
+  { id: "top10_10", name: "Contender", description: "Finish in the top 10 ten times.", stat: "top10", goal: 10, coins: 300, icon: "podium" },
+  { id: "kills_match_5", name: "Five Alarm", description: "Get 5 eliminations in one match.", stat: "bestKills", goal: 5, coins: 300, icon: "flame" },
+  { id: "kills_match_10", name: "One-Person Army", description: "Get 10 eliminations in one match.", stat: "bestKills", goal: 10, coins: 1000, icon: "skull" },
+  { id: "survive_15", name: "Hold the Line", description: "Survive 15 minutes in one match.", stat: "bestSurvived", goal: 900, coins: 200, icon: "shield" },
+  { id: "matches_25", name: "Regular", description: "Finish 25 matches.", stat: "matches", goal: 25, coins: 300, icon: "ticket" },
+  { id: "matches_100", name: "Veteran", description: "Finish 100 matches.", stat: "matches", goal: 100, coins: 1000, icon: "medal" },
+  { id: "kills_50", name: "Marksman", description: "Get 50 eliminations.", stat: "kills", goal: 50, coins: 300, icon: "crosshair" },
+  { id: "kills_250", name: "Rail Reaper", description: "Get 250 eliminations.", stat: "kills", goal: 250, coins: 1000, icon: "skull" },
+  { id: "wins_10", name: "Ten Down the Line", description: "Win 10 matches.", stat: "wins", goal: 10, coins: 1500, icon: "crown" },
+  { id: "level_10", name: "Rising Signal", description: "Reach level 10.", stat: "level", goal: 10, coins: 300, icon: "chevrons" },
+  { id: "level_25", name: "Signal Officer", description: "Reach level 25.", stat: "level", goal: 25, coins: 1000, icon: "chevrons" },
+  { id: "operators_3", name: "Collector", description: "Own 3 operators.", stat: "operators", goal: 3, coins: 300, icon: "users" },
+  { id: "tier_20", name: "Halfway Station", description: "Reach battle pass tier 20.", stat: "seasonTier", goal: 20, coins: 500, icon: "pass" },
+  { id: "weapon_10", name: "Weapon Master", description: "Get a weapon to level 10.", stat: "bestWeaponLevel", goal: 10, coins: 500, icon: "gun" },
+  { id: "playtime_10h", name: "Long Haul", description: "Play for 10 hours.", stat: "playtime", goal: 36000, coins: 500, icon: "clock" },
+  { id: "ghost_train", name: "Ghost Train", description: "Win a match without an elimination.", stat: "pacifistWins", goal: 1, coins: 1000, icon: "ghost", hidden: true }
+];
+
+// ---- Platform API calls (server to server) ----
+
+function storeConfigured(ctx) {
+  return !!(ctx.env && ctx.env["PLATFORM_API_URL"] && ctx.env["PLATFORM_SERVICE_KEY"]);
+}
+
+// { code, body } of a Platform API call; code 0 when it could not be reached
+function storeCall(ctx, nk, logger, method, path, body) {
+  try {
+    var res = nk.httpRequest(String(ctx.env["PLATFORM_API_URL"]).replace(/\/+$/, "") + path, method,
+      { "Content-Type": "application/json", Authorization: "Bearer " + ctx.env["PLATFORM_SERVICE_KEY"] },
+      body === undefined ? "" : JSON.stringify(body), 3000);
+    var parsed = null;
+    try { parsed = res.body ? JSON.parse(res.body) : null; } catch (e) { parsed = null; }
+    return { code: res.code, body: parsed };
+  } catch (e) {
+    logger.warn("store %s %s: %s", method, path, e.message);
+    return { code: 0, body: null };
+  }
+}
+
+// a store launch ticket -> { userId, displayName } (throws with a message the game can show)
+function redeemTicket(ctx, nk, logger, ticket) {
+  if (!storeConfigured(ctx)) { throw new Error("OneEngine sign-in is not available on this server"); }
+  if (typeof ticket !== "string" || ticket.length < 20 || ticket.length > 128 || ticket.indexOf(STORE_ID_PREFIX) === 0) {
+    throw new Error("sign in through the OneEngine Store");
+  }
+  var res = storeCall(ctx, nk, logger, "post", "/internal/tickets/redeem", { ticket: ticket });
+  if (res.code === 0) { throw new Error("the OneEngine Store cannot be reached, try again"); }
+  if (res.code !== 200 || !res.body) {
+    var code = res.body && res.body.error ? res.body.error.code : "";
+    logger.warn("ticket redeem refused: %d %s", res.code, code);
+    if (code === "email_not_verified") { throw new Error("confirm your email address in the OneEngine Store first"); }
+    if (code === "not_entitled") { throw new Error("this OneEngine account does not own Railbound"); }
+    throw new Error("the sign-in ticket is invalid or expired, sign in again");
+  }
+  var t = res.body;
+  if (!t.entitled || t.productId !== STORE_PRODUCT || !t.userId) { throw new Error("this OneEngine account does not own Railbound"); }
+  return { userId: String(t.userId), displayName: String(t.displayName || "") };
+}
+
+function beforeAuthenticateCustom(ctx, logger, nk, data) {
+  var t = redeemTicket(ctx, nk, logger, data.account && data.account.id);
+  data.account.id = STORE_ID_PREFIX + t.userId;
+  data.account.vars = { product: STORE_PRODUCT, ent: "1", oe_user: t.userId, oe_name: t.displayName.substring(0, 64) };
+  data.create = true;
+  data.username = "";   // Nakama picks a unique one; the store name is set after the account exists (two players may share a name)
+  return data;
+}
+
+// a new store account gets the store name as its display name and, when free, as its username
+function afterAuthenticateCustom(ctx, logger, nk, session, request) {
+  try {
+    if (!session || !session.created || !ctx.userId) { return; }
+    var vars = request && request.account && request.account.vars ? request.account.vars : {};
+    var name = vars.oe_name ? String(vars.oe_name).substring(0, 32) : "";
+    if (!name) { return; }
+    var base = name.replace(/[^A-Za-z0-9_.-]/g, "").substring(0, 20) || "operative";
+    var candidates = [base, base + "_" + nk.uuidv4().substring(0, 4), base + "_" + nk.uuidv4().substring(0, 8)];
+    for (var i = 0; i < candidates.length; i++) {
+      try { nk.accountUpdateId(ctx.userId, candidates[i], name, null, null, null, null, null); return; }
+      catch (e) { /* the username is taken: try the next one */ }
+    }
+    nk.accountUpdateId(ctx.userId, null, name, null, null, null, null, null);
+  } catch (e) {
+    logger.warn("store name for %s: %s", ctx.userId, e.message);
+  }
+}
+
+// linking a store identity to the signed-in account also needs a ticket (never a raw "oe:" id)
+function beforeLinkCustom(ctx, logger, nk, data) {
+  var t = redeemTicket(ctx, nk, logger, data && data.id);
+  data.id = STORE_ID_PREFIX + t.userId;
+  return data;
+}
+
+function storeUserOf(nk, userId) {
+  try {
+    var a = nk.accountGetId(userId);
+    return a.customId && a.customId.indexOf(STORE_ID_PREFIX) === 0 ? a.customId.substring(STORE_ID_PREFIX.length) : "";
+  } catch (e) { return ""; }
+}
+
+function timeMs(value) {
+  if (typeof value === "number") { return value < 1e12 ? value * 1000 : value; }
+  if (value && typeof value === "object" && value.seconds !== undefined) { return Number(value.seconds) * 1000; }
+  var t = Date.parse(String(value));
+  return isNaN(t) ? 0 : t;
+}
+
+function hasProgress(profile) {
+  return !!profile && (profile.matches > 0 || profile.totalXp > 0 || jsArray(profile.operators).length > 0 || profile.coins > 0);
+}
+
+function rpcAdoptGuest(ctx, logger, nk, payload) {
+  requireUser(ctx);
+  var request = payload ? JSON.parse(payload) : {};
+  var deviceId = request.deviceId ? String(request.deviceId) : "";
+  if (deviceId.length < 10 || deviceId.length > 128) { return result("bad_request"); }
+
+  var me = nk.accountGetId(ctx.userId);
+  if (!me.customId || me.customId.indexOf(STORE_ID_PREFIX) !== 0) { return result("not_store_account"); }
+  if ((me.devices && me.devices.length > 0) || me.email) { return result("store_account_has_other_logins"); }
+  var created = timeMs(me.user.createTime);
+  if (!created || Date.now() - created > ADOPT_WINDOW_MS) { return result("too_late"); }
+  var mine = readProfile(nk, ctx.userId);
+  if (mine && hasProgress(mine.value)) { return result("store_account_has_progress"); }
+
+  var guestId = "";
+  try { guestId = nk.authenticateDevice(deviceId, "", false).userId; } catch (e) { logger.info("adopt guest: no guest for that device (%s)", e.message); return result("no_guest"); }
+  if (!guestId || guestId === ctx.userId) { return result("no_guest"); }
+  var guest = nk.accountGetId(guestId);
+  if (guest.customId) { return result("guest_already_linked"); }
+  if (guest.email) { return result("not_a_guest"); }
+  if (guest.disableTime && timeMs(guest.disableTime) > 0) { return result("guest_disabled"); }
+  var gp = readProfile(nk, guestId);
+  var g = gp && gp.value ? gp.value : null;
+  var summary = { level: g ? g.level : 1, matches: g ? g.matches : 0, wins: g ? g.wins : 0, kills: g ? g.kills : 0, coins: g ? g.coins : 0, operators: g ? jsArray(g.operators).length : 0 };
+  if (!g || !hasProgress(g)) { return result("guest_has_no_progress", { guest: summary }); }
+  if (request.dryRun) { return result("ok", { guest: summary }); }
+
+  // the empty store account goes (that frees the "oe:" id), then the id joins the guest account
+  var storeId = me.customId;
+  var name = me.user.displayName || "";
+  nk.accountDeleteId(ctx.userId, false);
+  try {
+    nk.linkCustom(guestId, storeId);
+  } catch (e) {
+    logger.error("adopt guest: could not link %s to %s: %s", storeId, guestId, e.message);
+    return result("failed");
+  }
+  if (name) {
+    try { nk.accountUpdateId(guestId, null, name, null, null, null, null, null); } catch (e) { logger.warn("adopt guest: name: %s", e.message); }
+  }
+  logger.info("adopt guest: store account %s now signs in to guest account %s (level %d)", storeId, guestId, summary.level);
+  syncStore(ctx, nk, logger, guestId);
+  return result("moved", { userId: guestId, guest: summary });
+}
+
+// ---- achievements ----
+
+function achievementStats(profile, playtimeSeconds) {
+  var s = profile.stats || {};
+  var bestWeapon = 0;
+  for (var w in profile.weapons || {}) {
+    if (Object.prototype.hasOwnProperty.call(profile.weapons, w) && profile.weapons[w].level > bestWeapon) { bestWeapon = profile.weapons[w].level; }
+  }
+  return {
+    matches: profile.matches || 0, kills: profile.kills || 0, wins: profile.wins || 0, level: profile.level || 1,
+    operators: jsArray(profile.operators).length, seasonTier: seasonTier(profile), bestWeaponLevel: bestWeapon,
+    top10: s.top10 || 0, bestKills: s.bestKills || 0, bestSurvived: s.bestSurvived || 0, pacifistWins: s.pacifistWins || 0,
+    playtime: playtimeSeconds || 0
+  };
+}
+
+// per-match records the achievements need beyond the profile's totals (a new object, assigned once: see jsArray)
+function countMatchStats(profile, won, kills, survived, placement) {
+  var s = profile.stats || {};
+  profile.stats = {
+    top10: (s.top10 || 0) + (placement <= 10 ? 1 : 0),
+    bestKills: Math.max(s.bestKills || 0, kills),
+    bestSurvived: Math.max(s.bestSurvived || 0, survived),
+    pacifistWins: (s.pacifistWins || 0) + (won && kills === 0 ? 1 : 0)
+  };
+}
+
+// Unlocks what the profile has earned (inside mutateProfile). Returns the new unlocks: [{ id, name, coins }].
+function unlockAchievements(profile, now, playtimeSeconds) {
+  var have = profile.achievements || {};
+  var stats = achievementStats(profile, playtimeSeconds);
+  var fresh = [];
+  var changed = {};
+  for (var k in have) { if (Object.prototype.hasOwnProperty.call(have, k)) { changed[k] = have[k]; } }
+  for (var i = 0; i < ACHIEVEMENTS.length; i++) {
+    var a = ACHIEVEMENTS[i];
+    if (changed[a.id] || stats[a.stat] < a.goal) { continue; }
+    changed[a.id] = now;
+    profile.coins += a.coins;
+    fresh.push({ id: a.id, name: a.name, coins: a.coins });
+  }
+  if (fresh.length > 0) { profile.achievements = changed; }   // assigned once (storage values are Go-backed, see jsArray)
+  return fresh;
+}
+
+function achievementNotes(nk, logger, userId, fresh) {
+  if (!fresh || fresh.length === 0) { return; }
+  var notes = [];
+  for (var i = 0; i < fresh.length; i++) {
+    notes.push({ userId: userId, code: NOTE_ACHIEVEMENT, persistent: true, subject: "ACHIEVEMENT - " + fresh[i].name.toUpperCase(),
+      content: { id: fresh[i].id, name: fresh[i].name, coins: fresh[i].coins } });
+  }
+  try { nk.notificationsSend(notes); } catch (e) { logger.warn("achievement notifications for %s: %s", userId, e.message); }
+}
+
+function readPlaytime(nk, userId) {
+  var o = nk.storageRead([{ collection: PLAYTIME_COLLECTION, key: PLAYTIME_KEY, userId: userId }]);
+  return o && o.length > 0 ? o[0] : null;
+}
+
+function playtimeTotal(nk, userId) {
+  var p = readPlaytime(nk, userId);
+  return p && p.value ? p.value.total || 0 : 0;
+}
+
+function achievementList(profile, playtimeSeconds) {
+  var stats = achievementStats(profile, playtimeSeconds);
+  var have = profile.achievements || {};
+  var out = [];
+  for (var i = 0; i < ACHIEVEMENTS.length; i++) {
+    var a = ACHIEVEMENTS[i];
+    var at = have[a.id] || 0;
+    var shown = !a.hidden || at > 0;
+    out.push({ id: a.id, name: shown ? a.name : "Hidden", description: shown ? a.description : "Keep playing to find out.", hidden: !!a.hidden,
+      icon: shown ? a.icon : "", goal: a.goal, progress: Math.min(a.goal, stats[a.stat] || 0), coins: a.coins, unlocked: at > 0, unlockedAt: at || null });
+  }
+  return out;
+}
+
+function rpcAchievements(ctx, logger, nk, payload) {
+  requireUser(ctx);
+  var played = playtimeTotal(nk, ctx.userId);
+  var fresh = [];
+  var done = mutateProfile(nk, ctx.userId, function (profile, now) {
+    fresh = unlockAchievements(profile, now, played);
+    return fresh.length > 0 ? {} : null;
+  });
+  achievementNotes(nk, logger, ctx.userId, fresh);
+  if (fresh.length > 0) { syncStore(ctx, nk, logger, ctx.userId); }
+  var list = achievementList(done.profile, played);
+  var unlocked = 0;
+  for (var i = 0; i < list.length; i++) { if (list[i].unlocked) { unlocked++; } }
+  return result("ok", { achievements: list, unlocked: unlocked, total: list.length, newlyUnlocked: fresh, coins: done.profile.coins, store: !!storeUserOf(nk, ctx.userId) });
+}
+
+// the definitions as the store keeps them
+function storeDefinitions() {
+  var out = [];
+  for (var i = 0; i < ACHIEVEMENTS.length; i++) {
+    var a = ACHIEVEMENTS[i];
+    out.push({ id: a.id, name: a.name, description: a.description, hidden: !!a.hidden, icon: a.icon || "" });
+  }
+  return { achievements: out };
+}
+
+function registerStoreAchievements(ctx, nk, logger) {
+  if (!storeConfigured(ctx)) { return false; }
+  var res = storeCall(ctx, nk, logger, "put", "/internal/products/" + STORE_PRODUCT + "/achievements", storeDefinitions());
+  if (res.code !== 200) { logger.warn("store: achievement definitions not registered (%d)", res.code); return false; }
+  logger.info("store: %d achievement definitions registered", ACHIEVEMENTS.length);
+  return true;
+}
+
+// Reports a store account's unlocks the store has not confirmed yet, and its waiting play time (when due).
+// Bookkeeping in player_stats/store_sync (write-protected): { sent: { id: true }, playSeq }.
+function syncStore(ctx, nk, logger, userId, force) {
+  if (!storeConfigured(ctx)) { return; }
+  var storeUser = storeUserOf(nk, userId);
+  if (!storeUser) { return; }
+  try {
+    var syncObj = nk.storageRead([{ collection: PLAYTIME_COLLECTION, key: STORE_SYNC_KEY, userId: userId }]);
+    var sync = syncObj && syncObj.length > 0 ? syncObj[0].value : {};
+    var sent = {};
+    for (var s in sync.sent || {}) { if (Object.prototype.hasOwnProperty.call(sync.sent, s)) { sent[s] = true; } }
+    var profileObj = readProfile(nk, userId);
+    var have = profileObj && profileObj.value && profileObj.value.achievements ? profileObj.value.achievements : {};
+    var dirty = false;
+    var registered = false;
+    for (var id in have) {
+      if (!Object.prototype.hasOwnProperty.call(have, id) || sent[id]) { continue; }
+      var body = { userId: storeUser, productId: STORE_PRODUCT, achievementId: id, unlockedAt: have[id] };
+      var res = storeCall(ctx, nk, logger, "post", "/internal/achievements/unlock", body);
+      if (res.code === 404 && res.body && res.body.error && res.body.error.code === "unknown_achievement" && !registered) {
+        registered = registerStoreAchievements(ctx, nk, logger);   // the store did not have the definitions yet
+        if (registered) { res = storeCall(ctx, nk, logger, "post", "/internal/achievements/unlock", body); }
+      }
+      if (res.code === 200) { sent[id] = true; dirty = true; }
+      else { logger.warn("store: unlock %s of %s not reported (%d)", id, userId, res.code); }
+    }
+    var played = flushPlaytime(ctx, nk, logger, userId, storeUser, force);
+    if (dirty) {
+      nk.storageWrite([{ collection: PLAYTIME_COLLECTION, key: STORE_SYNC_KEY, userId: userId, value: { sent: sent }, permissionRead: 0, permissionWrite: 0 }]);
+    }
+    return played;
+  } catch (e) {
+    logger.warn("store sync for %s: %s", userId, e.message);
+  }
+}
+
+// ---- play time ----
+
+function rpcPlaytime(ctx, logger, nk, payload) {
+  requireUser(ctx);
+  var now = Date.now();
+  var added = 0, total = 0, session = 0;
+  for (var attempt = 0; attempt < 5; attempt++) {
+    var stored = readPlaytime(nk, ctx.userId);
+    var p = stored && stored.value ? stored.value : { total: 0, sessions: 0, lastBeat: 0, session: 0, unsynced: 0, lastFlush: 0, seq: 0 };
+    var v = { total: p.total || 0, sessions: p.sessions || 0, lastBeat: p.lastBeat || 0, session: p.session || 0, unsynced: p.unsynced || 0, lastFlush: p.lastFlush || 0, seq: p.seq || 0 };
+    var gap = (now - v.lastBeat) / 1000;
+    if (v.lastBeat > 0 && gap >= 0 && gap <= PLAYTIME_GAP_S) {
+      added = Math.min(gap, PLAYTIME_BEAT_MAX_S);
+    } else {
+      added = 0;
+      v.sessions++;
+      v.session = 0;
+    }
+    v.total += added; v.unsynced += added; v.session += added; v.lastBeat = now;
+    try {
+      nk.storageWrite([{ collection: PLAYTIME_COLLECTION, key: PLAYTIME_KEY, userId: ctx.userId, value: v, version: stored ? stored.version : "*", permissionRead: 1, permissionWrite: 0 }]);
+      total = v.total; session = v.session;
+      break;
+    } catch (e) {
+      if (attempt === 4) { throw e; }
+    }
+  }
+
+  // play-time achievements (only when one is due: the profile is not written every minute)
+  var fresh = [];
+  var profileObj = readProfile(nk, ctx.userId);
+  var have = profileObj && profileObj.value && profileObj.value.achievements ? profileObj.value.achievements : {};
+  for (var i = 0; i < ACHIEVEMENTS.length; i++) {
+    if (ACHIEVEMENTS[i].stat === "playtime" && !have[ACHIEVEMENTS[i].id] && total >= ACHIEVEMENTS[i].goal) {
+      mutateProfile(nk, ctx.userId, function (profile, t) { fresh = unlockAchievements(profile, t, total); return fresh.length > 0 ? {} : null; });
+      achievementNotes(nk, logger, ctx.userId, fresh);
+      break;
+    }
+  }
+  syncStore(ctx, nk, logger, ctx.userId, false);
+  return result("ok", { totalSeconds: Math.floor(total), sessionSeconds: Math.floor(session), added: Math.round(added), newlyUnlocked: fresh });
+}
+
+// forwards waiting play seconds of a store account (idempotent per report id); returns the seconds sent
+function flushPlaytime(ctx, nk, logger, userId, storeUser, force) {
+  var stored = readPlaytime(nk, userId);
+  if (!stored || !stored.value) { return 0; }
+  var v = stored.value;
+  var waiting = Math.floor(v.unsynced || 0);
+  var now = Date.now();
+  var minWait = Number(envOr(ctx, "PLAYTIME_FLUSH_MIN_S", PLAYTIME_FLUSH_MIN_S)), every = Number(envOr(ctx, "PLAYTIME_FLUSH_S", PLAYTIME_FLUSH_S));
+  if (waiting < 1 || (!force && (waiting < minWait || now - (v.lastFlush || 0) < every * 1000))) { return 0; }
+  var seq = v.seq || 0;
+  var res = storeCall(ctx, nk, logger, "post", "/internal/playtime", { userId: storeUser, productId: STORE_PRODUCT, seconds: Math.min(waiting, 21600), reportId: userId + ":" + seq, at: now });
+  if (res.code !== 200) { logger.warn("store: play time of %s not reported (%d)", userId, res.code); return 0; }
+  var sentSeconds = Math.min(waiting, 21600);
+  for (var attempt = 0; attempt < 5; attempt++) {
+    var cur = attempt === 0 ? stored : readPlaytime(nk, userId);
+    var c = cur.value;
+    var next = { total: c.total, sessions: c.sessions, lastBeat: c.lastBeat, session: c.session, unsynced: Math.max(0, (c.unsynced || 0) - sentSeconds), lastFlush: now, seq: seq + 1 };
+    try {
+      nk.storageWrite([{ collection: PLAYTIME_COLLECTION, key: PLAYTIME_KEY, userId: userId, value: next, version: cur.version, permissionRead: 1, permissionWrite: 0 }]);
+      return sentSeconds;
+    } catch (e) { /* a beat landed in between: read again */ }
+  }
+  return sentSeconds;
+}
+
+// ---- storage the client must never write ----
+// Server-owned per-player objects are stored with permissionWrite 0, so a client cannot CHANGE them; these hooks stop a client from
+// CREATING one first (a brand-new account could otherwise write its own profile, play time or match join record before the server
+// does). The client writes only its own collections (player_data, player_profiles).
+var SERVER_COLLECTIONS = [ECONOMY, PLAYTIME_COLLECTION, JOIN_COLLECTION, QUEUE_USER_COLLECTION, COLLECTION, GIFT_COLLECTION, MUTE_COLLECTION, REPORT_COLLECTION, QUEUE_OPEN_COLLECTION, QUEUE_PARTY_COLLECTION];
+
+function guardStorage(ctx, logger, nk, data) {
+  var objects = data && (data.objects || data.objectIds) ? (data.objects || data.objectIds) : [];
+  for (var i = 0; i < objects.length; i++) {
+    if (SERVER_COLLECTIONS.indexOf(String(objects[i].collection)) >= 0) {
+      logger.warn("storage: %s tried to write the server collection %s", ctx.userId, objects[i].collection);
+      throw new Error("this data is kept by the server");
+    }
+  }
+  return data;
+}
+
 function InitModule(ctx, logger, nk, initializer) {
   initializer.registerRpc("railbound_allocate", rpcAllocate);
   initializer.registerRpc("railbound_validate_join", rpcValidateJoin);
@@ -1949,6 +2396,15 @@ function InitModule(ctx, logger, nk, initializer) {
   initializer.registerRpc("railbound_chat_report", rpcChatReport);
   initializer.registerRpc("railbound_chat_mute", rpcChatMute);
   initializer.registerRpc("railbound_party_invite", rpcPartyInvite);
+  initializer.registerRpc("railbound_achievements", rpcAchievements);
+  initializer.registerRpc("railbound_playtime", rpcPlaytime);
+  initializer.registerRpc("railbound_adopt_guest", rpcAdoptGuest);
+  initializer.registerBeforeAuthenticateCustom(beforeAuthenticateCustom);
+  initializer.registerAfterAuthenticateCustom(afterAuthenticateCustom);
+  initializer.registerBeforeLinkCustom(beforeLinkCustom);
+  initializer.registerBeforeWriteStorageObjects(guardStorage);
+  initializer.registerBeforeDeleteStorageObjects(guardStorage);
+  registerStoreAchievements(ctx, nk, logger);
   initializer.registerRtBefore("ChannelJoin", beforeChannelJoin);
   initializer.registerRtBefore("ChannelMessageSend", beforeChannelMessageSend);
   initializer.registerLeaderboardReset(onLeaderboardReset);
@@ -1962,5 +2418,5 @@ function InitModule(ctx, logger, nk, initializer) {
     matchTerminate: queueTerminate,
     matchSignal: queueSignal
   });
-  logger.info("Railbound module loaded: RPCs railbound_allocate, railbound_validate_join, railbound_profile, railbound_buy_operator, railbound_claim_challenge, railbound_report_match, railbound_queue_join, railbound_set_loadout, railbound_upgrade_skill, railbound_claim_tier, the social RPCs (leaderboard, inbox, gifts, announcements, chat moderation), the chat hooks, the leaderboard reset hook and the railbound_queue match handler registered.");
+  logger.info("Railbound module loaded: RPCs railbound_allocate, railbound_validate_join, railbound_profile, railbound_buy_operator, railbound_claim_challenge, railbound_report_match, railbound_queue_join, railbound_set_loadout, railbound_upgrade_skill, railbound_claim_tier, the social RPCs (leaderboard, inbox, gifts, announcements, chat moderation), the chat hooks, the leaderboard reset hook, the railbound_queue match handler, OneEngine Store sign-in (" + (storeConfigured(ctx) ? "configured" : "NOT configured: PLATFORM_API_URL / PLATFORM_SERVICE_KEY unset") + "), achievements and play time registered.");
 }

@@ -59,14 +59,23 @@ spec:
             - "/bin/sh"
             - "-ecx"
             - |
-              exec /nakama/nakama --config /nakama/config/nakama-config.yml{{- if .Values.runtime.httpKeySecret }} --runtime.http_key "$NAKAMA_HTTP_KEY"{{- end }}
-          {{- if .Values.runtime.httpKeySecret }}
+              exec /nakama/nakama --config /nakama/config/nakama-config.yml{{- if .Values.runtime.httpKeySecret }} --runtime.http_key "$NAKAMA_HTTP_KEY"{{- end }}{{- if .Values.store.enabled }} --runtime.env "PLATFORM_SERVICE_KEY=$PLATFORM_SERVICE_KEY"{{- end }}
+          {{- if or .Values.runtime.httpKeySecret .Values.store.enabled }}
           env:
+            {{- if .Values.runtime.httpKeySecret }}
             - name: NAKAMA_HTTP_KEY
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.runtime.httpKeySecret.name | quote }}
                   key: {{ .Values.runtime.httpKeySecret.key | quote }}
+            {{- end }}
+            {{- if .Values.store.enabled }}
+            - name: PLATFORM_SERVICE_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.store.serviceKeySecret.name | quote }}
+                  key: {{ .Values.store.serviceKeySecret.key | quote }}
+            {{- end }}
           {{- end }}
           ports:
             - name: http
