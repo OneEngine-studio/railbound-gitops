@@ -6,6 +6,7 @@
 //     PLATFORM_API_URL=http://host.docker.internal:18080, PLATFORM_SERVICE_KEY=local-store-service-key,
 //     PLAYTIME_FLUSH_S=1, PLAYTIME_FLUSH_MIN_S=1, AGONES_API=http://host.docker.internal:18001 (node mock-agones.js)
 //   node store-test.js
+// Or against the Platform API docker image in production mode (no dev login): STORE_SIGNUP=1 node store-test.js
 const HOST = 'http://localhost:17350', SERVER_KEY = 'testkey', HTTP_KEY = 'test-http-key-not-the-default';
 const STORE = 'http://127.0.0.1:18080';
 let pass = 0, fail = 0;
@@ -15,11 +16,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const basic = { Authorization: 'Basic ' + Buffer.from(SERVER_KEY + ':').toString('base64'), 'Content-Type': 'application/json' };
 
 // ---- OneEngine Platform API (what the launcher / the game's store client does)
+// STORE_SIGNUP=1: the Platform API runs in production mode (its docker image), where /v1/dev/login does not exist; accounts are
+// then made with the real sign-up. It allows 5 sign-ups an hour per client address (behind its proxy), so each test account
+// comes from its own documentation address (RFC 5737), as separate players would.
+let signups = 0;
 async function storeUser(name, own = true) {
-  const r = await fetch(`${STORE}/v1/dev/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email: `${name.replace(/\W/g, '').toLowerCase()}-${Math.random().toString(36).slice(2, 7)}-${tag}@example.com`, displayName: name }) });
+  const email = `${name.replace(/\W/g, '').toLowerCase()}-${Math.random().toString(36).slice(2, 7)}-${tag}@example.com`;
+  const r = process.env.STORE_SIGNUP === '1'
+    ? await fetch(`${STORE}/v1/auth/register`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Forwarded-For': `192.0.2.${++signups}` }, body: JSON.stringify({ email, password: 'StoreTest-' + tag + '-Pw!', displayName: name }) })
+    : await fetch(`${STORE}/v1/dev/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, displayName: name }) });
   const b = await r.json();
+  if (!b.accessToken) throw new Error('store sign-in failed: ' + JSON.stringify(b));
   if (own) await fetch(`${STORE}/v1/library/railbound/claim`, { method: 'POST', headers: { Authorization: 'Bearer ' + b.accessToken } });
-  return { name, storeToken: b.accessToken, storeId: b.userId };
+  return { name, storeToken: b.accessToken, storeId: b.userId || (b.user && b.user.userId) };
 }
 async function ticket(su) {
   const r = await fetch(`${STORE}/v1/launch-tickets`, { method: 'POST', headers: { Authorization: 'Bearer ' + su.storeToken, 'Content-Type': 'application/json' }, body: JSON.stringify({ productId: 'railbound', deviceId: 'store-test-device-' + tag }) });
@@ -186,6 +195,8 @@ async function playMatch(user, matchId, placement, kills, survivedSeconds = 600)
   const buy3 = await rpc(P, 'railbound_buy_operator', { operatorId: 'op_vector_arctic' });
   check('the new operators are on sale at the server prices', buy3.status === 'ok' && buy3.prices.op_ranger === 3000 && buy3.prices.op_vector_shadow === 4000, { status: buy3.status, prices: buy3.prices });
   check('buying a third operator unlocks Collector', buy3.newlyUnlocked && buy3.newlyUnlocked.length === 1 && buy3.newlyUnlocked[0].id === 'operators_3', buy3.newlyUnlocked);
+  const swat = await rpc(P, 'railbound_buy_operator', { operatorId: 'op_swat' });
+  check('the dropped S.W.A.T. operator is no longer sold', swat.status !== 'ok' && !('op_swat' in (buy3.prices || {})), swat);
 
   // ---- a store account's unlocks reach the store
   await playMatch(A, 'store-' + tag + '-a1', 2, 1, 120);

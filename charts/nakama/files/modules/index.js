@@ -247,7 +247,6 @@ var OPERATOR_PRICES = {
   op_striker: 3000,
   op_cammy: 3500,
   op_tactical: 3500,
-  op_swat: 3000,
   op_ranger: 3000,
   op_ranger_urban: 3000,
   op_vector: 4000,
