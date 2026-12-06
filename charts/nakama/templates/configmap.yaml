@@ -38,12 +38,18 @@ data:
     runtime:
       http_key: {{ .Values.runtime.httpKey | quote }}
       path: {{ .Values.runtime.path | quote }}
-      {{- if .Values.agones.enabled }}
+      {{- if or .Values.agones.enabled .Values.store.enabled }}
       env:
+        {{- if .Values.agones.enabled }}
         - {{ printf "AGONES_NAMESPACE=%s" .Values.agones.namespace | quote }}
         - {{ printf "AGONES_FLEET=%s" .Values.agones.fleet | quote }}
         - {{ printf "AGONES_API=http://127.0.0.1:%v" .Values.agones.proxy.port | quote }}
         - {{ printf "PUBLIC_GAME_HOST=%s" .Values.agones.publicHost | quote }}
+        {{- end }}
+        {{- if .Values.store.enabled }}
+        # PLATFORM_SERVICE_KEY comes from the Secret (--runtime.env adds it to this list)
+        - {{ printf "PLATFORM_API_URL=%s" (required "store.apiUrl is required when store.enabled" .Values.store.apiUrl) | quote }}
+        {{- end }}
       {{- end }}
 
     matchmaker:

@@ -74,6 +74,17 @@ runtime:
     key: http-key
   path: "/nakama/data/modules"
 
+# OneEngine Store (the launcher): sign-in with store launch tickets, achievements and play time shown in the launcher.
+# Off until the store's Platform API runs where this pod can reach it. Guest sign-in, achievements and play time work without it.
+# The service key is the Platform API's PLATFORM_SERVICE_KEY, kept in a Secret (never in this public repo):
+#   kubectl -n apps create secret generic railbound-nakama-store --from-literal=platform-service-key='<the same value>'
+store:
+  enabled: false
+  apiUrl: ""                   # e.g. https://api.oneengine.example (no trailing slash)
+  serviceKeySecret:
+    name: railbound-nakama-store
+    key: platform-service-key
+
 # Game server allocation through Agones.
 # Nakama loads files/modules/index.js (RPC "railbound_allocate"). The module talks to the Kubernetes API through a
 # `kubectl proxy` sidecar that runs with this release's service account, which may only create GameServerAllocations
