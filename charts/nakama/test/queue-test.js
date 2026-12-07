@@ -111,6 +111,14 @@ const stats = async () => (await fetch(AGONES + '/stats')).json();
   const fresh = await rpc(B.user, 'railbound_queue_join', { mode: 'br_solo', newMatch: true });
   check('asking for a NEW match puts the player into a new session (never the running match)', fresh.data && fresh.data.status === 'queued' && fresh.data.sessionId !== S1, fresh.data);
 
+  // ---------------------------------------------------------------- 4b. the running match's game server is gone (shut down)
+  const gsM = (await (await fetch(`${AGONES}/stats`)).json()).find(x => x.matchId === M);
+  const reAlive = await rpc(C.user, 'railbound_queue_join', { mode: 'br_solo' });
+  check('while its game server runs, a locked-in player is sent back to it', reAlive.data && reAlive.data.status === 'assigned' && reAlive.data.matchId === M, reAlive.data);
+  await fetch(`${AGONES}/kill?name=${encodeURIComponent(gsM ? gsM.name : '')}`);
+  const reDead = await rpc(C.user, 'railbound_queue_join', { mode: 'br_solo' });
+  check('once its game server is gone, a locked-in player is queued for a NEW match', !!gsM && reDead.data && reDead.data.status === 'queued' && reDead.data.sessionId !== S1, { gsM, reply: reDead.data });
+
   // ---------------------------------------------------------------- 5. match over -> COMPLETED
   const rep = await srv('railbound_report_match', { matchId: M, players: [{ userId: A.user.uid, placement: 1, totalPlayers: 20, kills: 0, survivedSeconds: 60 }] });
   check('report_match pays a roster player', rep.results && rep.results[0].status === 'paid', rep);

@@ -97,6 +97,28 @@ function allocateGameServer(ctx, nk, matchId, players) {
   return { name: status.gameServerName, host: envOr(ctx, "PUBLIC_GAME_HOST", status.address), port: port };
 }
 
+// True when the game server named in a match record no longer runs that match: Agones has deleted it (it shut down,
+// e.g. nobody joined in time) or it now carries another match. Any other answer (API down, timeout) counts as alive,
+// so a hiccup never moves a player out of a match that is still running.
+function gameServerGone(ctx, logger, nk, name, matchId) {
+  if (!name) { return false; }
+  var api = envOr(ctx, "AGONES_API", "http://127.0.0.1:8001");
+  var namespace = envOr(ctx, "AGONES_NAMESPACE", "platform");
+  try {
+    var response = nk.httpRequest(api + "/apis/agones.dev/v1/namespaces/" + namespace + "/gameservers/" + encodeURIComponent(name), "get", { Accept: "application/json" }, "", 4000);
+    if (response.code === 404) { return true; }
+    if (response.code < 200 || response.code >= 300) { return false; }
+    var gs = JSON.parse(response.body);
+    var state = gs.status ? gs.status.state : "";
+    var annotations = gs.metadata && gs.metadata.annotations ? gs.metadata.annotations : {};
+    var owner = annotations["railbound.io/match-id"];
+    return state === "Shutdown" || state === "Unhealthy" || state === "Error" || (owner !== undefined && owner !== String(matchId));
+  } catch (e) {
+    logger.warn("gameServerGone: could not ask Agones about %s: %s", name, e.message);
+    return false;
+  }
+}
+
 function rpcAllocate(ctx, logger, nk, payload) {
   if (!ctx.userId) {
     throw new Error("authentication required");
@@ -1906,7 +1928,10 @@ function rpcQueueJoin(ctx, logger, nk, payload) {
       var match = readMatch(nk, rec.value.matchId);
       var mv = match ? match.value : null;
       var inRoster = mv && mv.roster && mv.roster.indexOf(ctx.userId) >= 0;
-      if (inRoster && mv.status === "ready" && Date.now() - (mv.startedAt || 0) < QUEUE_RECONNECT_MS && !request.newMatch) {
+      if (inRoster && mv.status === "ready" && Date.now() - (mv.startedAt || 0) < QUEUE_RECONNECT_MS && !request.newMatch &&
+          gameServerGone(ctx, logger, nk, mv.name, rec.value.matchId)) {
+        logger.info("queue: %s's match %s lost its game server %s; queueing for a new match", ctx.userId, rec.value.matchId, mv.name);
+      } else if (inRoster && mv.status === "ready" && Date.now() - (mv.startedAt || 0) < QUEUE_RECONNECT_MS && !request.newMatch) {
         logger.info("queue: %s gets its running match %s again (reconnect)", ctx.userId, rec.value.matchId);
         return result("assigned", { matchId: rec.value.matchId, host: mv.host, port: mv.port, name: mv.name, token: issueJoinToken(nk, rec.value.matchId, ctx.userId), players: mv.roster.length });
       }
