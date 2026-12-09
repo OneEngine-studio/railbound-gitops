@@ -79,8 +79,10 @@ runtime:
 # The service key is the Platform API's PLATFORM_SERVICE_KEY, kept in a Secret (never in this public repo):
 #   kubectl -n apps create secret generic railbound-nakama-store --from-literal=platform-service-key='<the same value>'
 store:
-  enabled: false
-  apiUrl: ""                   # e.g. https://api.oneengine.example (no trailing slash)
+  enabled: true
+  apiUrl: "https://store.kushanherath.me"
+  # true: OneEngine Store sign-in only (email and new guest sign-ins are refused; see beforeAuthenticateDevice in the module)
+  only: true
   serviceKeySecret:
     name: railbound-nakama-store
     key: platform-service-key

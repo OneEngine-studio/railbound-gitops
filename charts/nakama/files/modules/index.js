@@ -439,7 +439,7 @@ function mutateProfile(nk, userId, change) {
 function publicProfile(profile) {
   var out = {};
   for (var key in profile) {
-    if (Object.prototype.hasOwnProperty.call(profile, key) && key !== "paid" && key !== "lbPaid") {
+    if (Object.prototype.hasOwnProperty.call(profile, key) && key !== "paid" && key !== "lbPaid" && key !== "orders") {
       out[key] = profile[key];
     }
   }
@@ -2080,10 +2080,16 @@ function beforeAuthenticateCustom(ctx, logger, nk, data) {
 // a new store account gets the store name as its display name and, when free, as its username
 function afterAuthenticateCustom(ctx, logger, nk, session, request) {
   try {
-    if (!session || !session.created || !ctx.userId) { return; }
+    if (!session || !ctx.userId) { return; }
     var vars = request && request.account && request.account.vars ? request.account.vars : {};
     var name = vars.oe_name ? String(vars.oe_name).substring(0, 32) : "";
     if (!name) { return; }
+    if (!session.created) {
+      // an existing account shows the store name the player has now (renamed in the store, or a moved guest account)
+      var acc = nk.accountGetId(ctx.userId);
+      if (acc && acc.user && acc.user.displayName !== name) { nk.accountUpdateId(ctx.userId, null, name, null, null, null, null, null); }
+      return;
+    }
     var base = name.replace(/[^A-Za-z0-9_.-]/g, "").substring(0, 20) || "operative";
     var candidates = [base, base + "_" + nk.uuidv4().substring(0, 4), base + "_" + nk.uuidv4().substring(0, 8)];
     for (var i = 0; i < candidates.length; i++) {
@@ -2096,11 +2102,93 @@ function afterAuthenticateCustom(ctx, logger, nk, session, request) {
   }
 }
 
+// STORE_ONLY=true (production, store.only): players sign in with the OneEngine Store only. Email sign-in is refused, and so is a
+// device (guest) sign-in, except for a device account that already carries a store identity: a guest account whose progress
+// was moved into a store account (railbound_adopt_guest) signs in that way once, and so does an older client renewing its session.
+function storeOnly(ctx) { return !!(ctx.env && String(ctx.env["STORE_ONLY"]).toLowerCase() === "true"); }
+
+function beforeAuthenticateEmail(ctx, logger, nk, data) {
+  if (storeOnly(ctx)) { throw new Error("sign in with your OneEngine account to play"); }
+  return data;
+}
+
+function beforeAuthenticateDevice(ctx, logger, nk, data) {
+  if (!storeOnly(ctx)) { return data; }
+  var id = data && data.account ? String(data.account.id || "") : "";
+  var rows = id ? nk.sqlQuery("SELECT u.custom_id FROM user_device d JOIN users u ON u.id = d.user_id WHERE d.id = $1", [id]) : [];
+  var custom = rows.length > 0 && rows[0].custom_id ? String(rows[0].custom_id) : "";
+  if (custom.indexOf(STORE_ID_PREFIX) !== 0) { throw new Error("sign in with your OneEngine account to play"); }
+  data.create = false;
+  return data;
+}
+
 // linking a store identity to the signed-in account also needs a ticket (never a raw "oe:" id)
 function beforeLinkCustom(ctx, logger, nk, data) {
   var t = redeemTicket(ctx, nk, logger, data && data.id);
   data.id = STORE_ID_PREFIX + t.userId;
   return data;
+}
+
+// ---- Coin packs bought with real money (OneEngine Store, Stripe Checkout). The store keeps the prices and the orders; Stripe's
+// signed webhook marks an order paid there. This module delivers a paid order: it adds the coins to the profile, keyed by the
+// order id (so a retry never pays twice), and only then tells the store the order was delivered.
+function rpcCoinPacks(ctx, logger, nk, payload) {
+  requireUser(ctx);
+  if (!storeConfigured(ctx)) { return JSON.stringify({ status: "off", enabled: false, packs: [] }); }
+  var r = storeCall(ctx, nk, logger, "GET", "/v1/products/" + STORE_PRODUCT + "/coin-packs");
+  if (r.code !== 200 || !r.body) { return JSON.stringify({ status: "unavailable", enabled: false, packs: [] }); }
+  return JSON.stringify({ status: "ok", enabled: !!r.body.enabled, packs: r.body.packs || [] });
+}
+
+function rpcCoinCheckout(ctx, logger, nk, payload) {
+  requireUser(ctx);
+  var request = payload ? JSON.parse(payload) : {};
+  var packId = request.packId ? String(request.packId).substring(0, 64) : "";
+  if (!storeConfigured(ctx)) { return JSON.stringify({ status: "off" }); }
+  var storeId = storeUserOf(nk, ctx.userId);
+  if (!storeId) { return JSON.stringify({ status: "not_store_account" }); }
+  var r = storeCall(ctx, nk, logger, "POST", "/internal/payments/checkout", { userId: storeId, productId: STORE_PRODUCT, packId: packId });
+  if (r.code === 200 && r.body && r.body.url) {
+    logger.info("coin checkout: %s pack %s order %s", ctx.userId, packId, r.body.orderId);
+    return JSON.stringify({ status: "ok", url: String(r.body.url), orderId: String(r.body.orderId), coins: r.body.coins });
+  }
+  var code = r.body && r.body.error ? String(r.body.error.code) : "unavailable";
+  var message = r.body && r.body.error ? String(r.body.error.message) : "The payment page could not be opened. Try again in a moment.";
+  return JSON.stringify({ status: code, message: message });
+}
+
+function rpcClaimPurchases(ctx, logger, nk, payload) {
+  requireUser(ctx);
+  var delivered = [];
+  var storeId = storeConfigured(ctx) ? storeUserOf(nk, ctx.userId) : "";
+  if (!storeId) { return profileReply("ok", currentProfile(nk, ctx.userId), { delivered: delivered }); }
+  var r = storeCall(ctx, nk, logger, "GET", "/internal/payments/pending?userId=" + encodeURIComponent(storeId) + "&productId=" + STORE_PRODUCT);
+  var orders = r.code === 200 && r.body && r.body.orders ? r.body.orders : [];
+  var done = null;
+  for (var i = 0; i < orders.length; i++) {
+    var order = orders[i];
+    var id = String(order.orderId || "");
+    var coins = Math.floor(Number(order.coins) || 0);
+    if (!/^ord_[a-f0-9]{32}$/.test(id) || coins <= 0 || coins > 100000) { logger.warn("coin order %s: refused (%s coins)", id, coins); continue; }
+    var credited = false;
+    done = mutateProfile(nk, ctx.userId, function (profile) {
+      credited = false;
+      var ids = jsArray(profile.orders || []);
+      if (ids.indexOf(id) >= 0) { return null; }
+      ids.push(id);
+      profile.orders = ids;
+      profile.coins += coins;
+      credited = true;
+      return {};
+    });
+    if (credited) {
+      logger.info("coin order %s: %d coins to %s", id, coins, ctx.userId);
+      delivered.push({ orderId: id, coins: coins });
+    }
+    // confirmed even when it was credited earlier and only the confirmation was lost
+    storeCall(ctx, nk, logger, "POST", "/internal/payments/delivered", { orderId: id, userId: storeId });
+  }
+  return profileReply("ok", done ? done.profile : currentProfile(nk, ctx.userId), { delivered: delivered });
 }
 
 function storeUserOf(nk, userId) {
@@ -2423,8 +2511,13 @@ function InitModule(ctx, logger, nk, initializer) {
   initializer.registerRpc("railbound_achievements", rpcAchievements);
   initializer.registerRpc("railbound_playtime", rpcPlaytime);
   initializer.registerRpc("railbound_adopt_guest", rpcAdoptGuest);
+  initializer.registerRpc("railbound_coin_packs", rpcCoinPacks);
+  initializer.registerRpc("railbound_coin_checkout", rpcCoinCheckout);
+  initializer.registerRpc("railbound_claim_purchases", rpcClaimPurchases);
   initializer.registerBeforeAuthenticateCustom(beforeAuthenticateCustom);
   initializer.registerAfterAuthenticateCustom(afterAuthenticateCustom);
+  initializer.registerBeforeAuthenticateEmail(beforeAuthenticateEmail);
+  initializer.registerBeforeAuthenticateDevice(beforeAuthenticateDevice);
   initializer.registerBeforeLinkCustom(beforeLinkCustom);
   initializer.registerBeforeWriteStorageObjects(guardStorage);
   initializer.registerBeforeDeleteStorageObjects(guardStorage);

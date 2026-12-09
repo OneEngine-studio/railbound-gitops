@@ -49,6 +49,7 @@ data:
         {{- if .Values.store.enabled }}
         # PLATFORM_SERVICE_KEY comes from the Secret (--runtime.env adds it to this list)
         - {{ printf "PLATFORM_API_URL=%s" (required "store.apiUrl is required when store.enabled" .Values.store.apiUrl) | quote }}
+        - {{ printf "STORE_ONLY=%v" (.Values.store.only | default false) | quote }}
         {{- end }}
       {{- end }}
 
